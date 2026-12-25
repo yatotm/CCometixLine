@@ -181,6 +181,21 @@ pub struct Thinking {
     pub enabled: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub struct RateWindow {
+    pub used_percentage: f64,
+    pub resets_at: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RateLimits {
+    #[serde(deserialize_with = "lenient_opt")]
+    pub five_hour: Option<RateWindow>,
+    #[serde(deserialize_with = "lenient_opt")]
+    pub seven_day: Option<RateWindow>,
+}
+
 /// Prompt cache telemetry reported by Claude Code (v2.1.251+).
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -274,6 +289,10 @@ pub struct InputData {
     pub fast_mode: Option<bool>,
     #[serde(deserialize_with = "lenient_opt")]
     pub prompt_cache: Option<PromptCache>,
+    #[serde(deserialize_with = "lenient_default")]
+    pub rate_limits: RateLimits,
+    #[serde(deserialize_with = "lenient_opt")]
+    pub session_id: Option<String>,
     #[serde(deserialize_with = "lenient_opt")]
     pub worktree: Option<Worktree>,
     #[serde(deserialize_with = "lenient_opt")]

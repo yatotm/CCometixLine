@@ -38,22 +38,6 @@ impl OptionItem {
             kind: OptionKind::Bool,
         }
     }
-
-    fn uint(key: &str, value: u64) -> Self {
-        Self {
-            key: key.to_string(),
-            value: serde_json::Value::from(value),
-            kind: OptionKind::Uint,
-        }
-    }
-
-    fn string(key: &str, value: &str) -> Self {
-        Self {
-            key: key.to_string(),
-            value: serde_json::Value::String(value.to_string()),
-            kind: OptionKind::String,
-        }
-    }
 }
 
 fn default_options(id: SegmentId) -> Vec<OptionItem> {
@@ -63,12 +47,7 @@ fn default_options(id: SegmentId) -> Vec<OptionItem> {
         SegmentId::Git => items.push(OptionItem::bool("show_sha", false)),
         SegmentId::ContextWindow => items.push(OptionItem::bool("dynamic_color", true)),
         SegmentId::Session => items.push(OptionItem::bool("show_name", true)),
-        SegmentId::Usage => {
-            let url = "https://api.anthropic.com";
-            items.push(OptionItem::string("api_base_url", url));
-            items.push(OptionItem::uint("cache_duration", 300));
-            items.push(OptionItem::uint("timeout", 2));
-        }
+        SegmentId::Usage => items.push(OptionItem::bool("codexbar_sync", false)),
         _ => {}
     }
     items
@@ -87,6 +66,10 @@ pub fn effective_options(segment: &SegmentConfig) -> Vec<OptionItem> {
         .options
         .keys()
         .filter(|k| !items.iter().any(|item| &item.key == *k))
+        .filter(|k| {
+            segment.id != SegmentId::Usage
+                || !matches!(k.as_str(), "api_base_url" | "cache_duration" | "timeout")
+        })
         .collect();
     extra_keys.sort();
 
@@ -467,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_options_preserves_usage_order_and_custom_keys() {
+    fn usage_hides_obsolete_network_options_and_preserves_custom_keys() {
         let config = ThemePresets::get_cometix();
         let mut usage = config
             .segments
@@ -476,14 +459,15 @@ mod tests {
             .unwrap()
             .clone();
         let opts = &mut usage.options;
+        opts.insert("timeout".into(), 10.into());
+        opts.insert("api_base_url".into(), "ignored".into());
+        opts.insert("cache_duration".into(), 180.into());
         opts.insert("z_custom".to_string(), serde_json::Value::Bool(true));
 
         let opts = effective_options(&usage);
         let keys: Vec<&str> = opts.iter().map(|o| o.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec!["api_base_url", "cache_duration", "timeout", "z_custom"]
-        );
-        assert_eq!(opts[1].value, serde_json::Value::from(180u64));
+        assert_eq!(keys, vec!["codexbar_sync", "z_custom"]);
+        assert_eq!(opts[0].value, serde_json::Value::Bool(false));
+        assert_eq!(usage.options["timeout"], 10);
     }
 }

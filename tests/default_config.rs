@@ -38,18 +38,7 @@ fn default_config_keeps_segment_options() {
         .iter()
         .find(|s| s.id == SegmentId::Usage)
         .expect("usage segment");
-    assert_eq!(
-        usage.options.get("api_base_url").and_then(|v| v.as_str()),
-        Some("https://api.anthropic.com")
-    );
-    assert_eq!(
-        usage.options.get("cache_duration").and_then(|v| v.as_u64()),
-        Some(180)
-    );
-    assert_eq!(
-        usage.options.get("timeout").and_then(|v| v.as_u64()),
-        Some(2)
-    );
+    assert!(usage.options.is_empty());
 
     let git = config
         .segments

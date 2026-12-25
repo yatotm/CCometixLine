@@ -8,13 +8,21 @@
 ![License:MIT](https://img.shields.io/static/v1?label=License&message=MIT&color=blue&style=flat-square)
 
 > **Fork 说明** — 本仓库是 [Haleclipse/CCometixLine](https://github.com/Haleclipse/CCometixLine)（基于 v1.1.2）的维护分支，npm 包名为 `@yatotm/ccline`。相对上游 v1 的改动：
-> - **用量段** 通过 `/api/oauth/usage` 同时显示七天和五小时用量（`7d% 5h%`），确保多端使用准确；严格遵循 `settings.json` / `settings.local.json` 代理配置（支持 `socks5`，代理异常 fail-closed 绝不直连），内置 429 退避，并使用当前 Claude Code 真实版本号作为 User-Agent。
+> - **用量段** 从 Claude Code 状态栏输入的 `rate_limits` 读取七天和五小时已用比例（`7d% 5h%`），不读取 Claude 登录凭据，也不请求额度接口。可选的 CodexBar 跨机显示默认关闭。
 > - **上下文窗口** 优先使用 Claude Code 原生 `context_window` 字段（`context_window_size`、`current_usage`、`used_percentage`），支持 1M 自动识别、Fable/Mythos 默认 1M，以及阈值动态变色（`≥60%` 黄色、`≥80%` 红色）。
 > - **Prompt Cache 与 Claude Code 2.1.x 新字段**：新增 `Cache` 段显示缓存剩余保鲜时间与命中率；`Model` 段显示推理强度（`Low`/`Med`/`High`/`xHigh`/`Max`）、fast mode 与当前子代理；`Git` 段支持 worktree 标记并合并为单次 `git status --porcelain=v2 --branch`（Windows 隐藏黑窗）；`Session` 显示 `/rename` 会话名（可在配置中通过 `show_name = false` 关闭）；`OutputStyle` 显示 Vim 模式。
 > - **窄终端按需双行/多行显示**：读取 `COLUMNS` 并在终端变窄时按段优雅换行，宽屏保持单行不变。
 > - **Windows 图标**：使用系统自带字体（未安装 Nerd Font）的 cmd/PowerShell 下，图标自动退回主题的 emoji 版本而不是显示 `?`；已安装 Nerd Font 时，把 BMP 之外的 Material Design 图标替换为 BMP 内等价图标。可用 `CCLINE_NERD_FONT=1` / `0` 强制指定；`ccline --install-font` 可为 Windows Terminal 安装内置的 Nerd Font 符号字体。
 > - **默认配置** 为 `cometix` 主题且所有段落启用。
 > - 单字段容错反序列化（兼容字符串 `model`、浮点毫秒、缺失/`null` 字段）。
+
+## 离线订阅额度
+
+[Claude Code 状态栏](https://code.claude.com/docs/en/statusline#rate-limit-usage)在会话收到首次响应后才可能提供额度，两个窗口可独立缺失。CC Line 在各自的 `CLAUDE_CONFIG_DIR` 下用 `ccline/.native_usage.json` 共享本机各终端的读数，默认目录为 `~/.claude`。缺少有效记录时显示 `--`，已知五小时窗口到期后显示已用 `0%`，等待下次真实响应确定新截止时间。周额度后的日期沿用原来的本地时间格式。
+
+旧配置的 `api_base_url`、`cache_duration`、`timeout` 不再生效。旧版 `.api_usage_cache.json` 保留原样，不用来填补缺失数据。
+
+同一订阅的多台设备可在用量段的 `[segments.options]` 设置 `codexbar_sync = true`，也可直接使用 `ccline --codexbar`。这两种方式都允许配套的 CodexBar 和探针通过用户配置的中枢交换额度。CC Line 仅读取本地的 `codexbar-usage/claude-quota.json`，不自行联网。未使用 CodexBar 时无需任何配置。不同订阅应使用不同配置目录，不要把它们放入同一同步组。
 
 ## 截图
 

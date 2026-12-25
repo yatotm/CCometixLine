@@ -1,5 +1,5 @@
 use ccometixline::cli::Cli;
-use ccometixline::config::{Config, InputData};
+use ccometixline::config::{Config, InputData, SegmentId};
 use ccometixline::core::{collect_all_segments, StatusLineGenerator};
 use ccometixline::ui::{MainMenu, MenuResult};
 use std::io::{self, IsTerminal};
@@ -26,6 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Apply theme override if provided
     if let Some(theme) = cli.theme {
         config = ccometixline::ui::themes::ThemePresets::get_theme(&theme);
+    }
+
+    if cli.codexbar {
+        for segment in &mut config.segments {
+            if segment.id == SegmentId::Usage {
+                segment.options.insert("codexbar_sync".into(), true.into());
+            }
+        }
     }
 
     // Check if stdin has data

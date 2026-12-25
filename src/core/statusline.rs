@@ -558,7 +558,6 @@ pub fn collect_all_segments(
     let mut results = Vec::new();
 
     for segment_config in &config.segments {
-        // Skip disabled segments to avoid unnecessary API requests
         if !segment_config.enabled {
             continue;
         }

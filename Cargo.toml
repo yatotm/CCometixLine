@@ -20,7 +20,7 @@ ratatui = "0.30"
 crossterm = "0.29"
 ansi-to-tui = "8.0"
 
-ureq = { version = "3.0", features = ["json", "socks-proxy"] }
+ureq = { version = "3.0", features = ["json"] }
 semver = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6.0"

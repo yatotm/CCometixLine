@@ -1,99 +1,303 @@
 use super::{Segment, SegmentData};
-use crate::config::{InputData, SegmentId};
-use crate::utils::credentials;
+use crate::config::{InputData, RateWindow, SegmentId};
 use chrono::{DateTime, Datelike, Duration, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-const DEFAULT_API_BASE_URL: &str = "https://api.anthropic.com";
-const DEFAULT_CACHE_DURATION_SECS: u64 = 300;
-const DEFAULT_TIMEOUT_SECS: u64 = 2;
-const RATE_LIMIT_BACKOFF_BASE_SECS: i64 = 60;
-const RATE_LIMIT_BACKOFF_MAX_SECS: i64 = 900;
-const ERROR_BACKOFF_BASE_SECS: i64 = 30;
-const ERROR_BACKOFF_MAX_SECS: i64 = 300;
+const FIVE_HOURS: i64 = 5 * 3600;
+const WEEK: i64 = 7 * 86400;
+const CACHE_NAME: &str = ".native_usage.json";
 
-#[derive(Debug, Deserialize)]
-struct ApiUsageResponse {
-    five_hour: UsagePeriod,
-    seven_day: UsagePeriod,
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Sample {
+    #[serde(flatten)]
+    window: RateWindow,
+    observed_at: i64,
 }
 
-#[derive(Debug, Deserialize)]
-struct UsagePeriod {
-    utilization: f64,
-    resets_at: Option<String>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct ApiUsageCache {
-    #[serde(default)]
-    five_hour_utilization: Option<f64>,
-    #[serde(default)]
-    seven_day_utilization: Option<f64>,
-    #[serde(default)]
-    resets_at: Option<String>,
-    #[serde(default)]
-    cached_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    retry_after: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    consecutive_failures: u32,
-}
-
-fn is_zero(v: &u32) -> bool {
-    *v == 0
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ProxySetting {
-    Configured(String),
-    None,
-}
-
-enum FetchOutcome {
-    Ok(ApiUsageResponse),
-    RateLimited,
-    Failed,
-    ProxyError,
-}
-
-pub struct UsageSegment {
-    api_base_url: String,
-    cache_duration: u64,
-    timeout: u64,
-}
-
-impl Default for UsageSegment {
-    fn default() -> Self {
-        Self::new()
+impl Sample {
+    fn valid(self, now: i64, duration: i64) -> bool {
+        self.observed_at > 0
+            && self.observed_at <= now
+            && (0.0..=100.0).contains(&self.window.used_percentage)
+            && self.window.resets_at > self.observed_at
+            && self.window.resets_at - self.observed_at <= duration + 60
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Quota {
+    five_hour: Option<Sample>,
+    seven_day: Option<Sample>,
+    cleared_at: i64,
+}
+
+impl Quota {
+    fn validate(&mut self, now: i64) {
+        // 已结束的短窗只证明额度已恢复, 不推算下一次截止时间
+        self.five_hour = self.five_hour.filter(|s| s.valid(now, FIVE_HOURS));
+        self.seven_day = self
+            .seven_day
+            .filter(|s| s.valid(now, WEEK) && s.window.resets_at > now);
+        if !self
+            .seven_day
+            .is_some_and(|s| (1..=s.observed_at).contains(&self.cleared_at))
+        {
+            self.cleared_at = 0;
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.cleared_at = self.cleared_at.max(other.cleared_at);
+        for (slot, incoming) in [
+            (&mut self.five_hour, other.five_hour),
+            (&mut self.seven_day, other.seven_day),
+        ] {
+            *slot = slot.filter(|s| s.observed_at >= self.cleared_at);
+            let Some(new) = incoming.filter(|s| s.observed_at >= self.cleared_at) else {
+                continue;
+            };
+            if slot.is_none_or(|old| {
+                (new.window.resets_at, new.window.used_percentage)
+                    > (old.window.resets_at, old.window.used_percentage)
+            }) {
+                *slot = Some(new);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Session {
+    id: u64,
+    five_hour: Option<RateWindow>,
+    seven_day: Option<RateWindow>,
+    requests: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct PendingZero {
+    session: u64,
+    five_hour: Option<Sample>,
+    at: i64,
+    reset: i64,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Cache {
+    quota: Quota,
+    sessions: Vec<Session>,
+    pending: Option<PendingZero>,
+    codexbar_sync: bool,
+}
+
+impl Cache {
+    fn observe(&mut self, input: &InputData, now: i64, shared: Quota) {
+        self.quota.validate(now);
+        if self.quota.seven_day.is_none() {
+            self.pending = None;
+        }
+        let sample = |value: Option<RateWindow>, duration| {
+            value
+                .map(|window| Sample {
+                    window,
+                    observed_at: now,
+                })
+                .filter(|s| s.valid(now, duration))
+        };
+        let mut five = sample(input.rate_limits.five_hour, FIVE_HOURS);
+        let paired = five.is_some();
+        let mut week = sample(input.rate_limits.seven_day, WEEK);
+        if five.is_none() && week.is_none() {
+            return;
+        }
+
+        // 只记录会话指纹, 重绘和窗口消失都不能延长旧观测的时间
+        let mut hash = DefaultHasher::new();
+        input
+            .session_id
+            .as_deref()
+            .unwrap_or(&input.transcript_path)
+            .hash(&mut hash);
+        let id = hash.finish();
+        let index = self.sessions.iter().position(|s| s.id == id);
+        let mut last = index.map(|i| self.sessions.remove(i)).unwrap_or_default();
+        last.id = id;
+        let requests = input.prompt_cache.as_ref().and_then(|pc| pc.requests);
+        let fresh_request = matches!((requests, last.requests), (Some(n), Some(old)) if n > old);
+        last.requests = requests.or(last.requests);
+        let previous_week = last.seven_day;
+        for (slot, incoming) in [
+            (&mut last.five_hour, &mut five),
+            (&mut last.seven_day, &mut week),
+        ] {
+            if let Some(s) = incoming {
+                if *slot == Some(s.window) && !fresh_request {
+                    *incoming = None;
+                } else {
+                    *slot = Some(s.window);
+                }
+            }
+        }
+        self.sessions.insert(index.unwrap_or(0), last);
+        self.sessions.truncate(64);
+
+        // 新见的空闲终端可能只重绘清零前的周用量, 等到该终端实际推进再采用
+        if !paired && previous_week.is_none() {
+            let mut visible = self.quota;
+            visible.merge(shared);
+            if let (Some(current), Some(new)) = (visible.seven_day, week) {
+                if visible.cleared_at > 0
+                    && new.window.resets_at == current.window.resets_at
+                    && new.window.used_percentage > current.window.used_percentage + 1.0
+                {
+                    return;
+                }
+            }
+        }
+
+        // 中枢的清零点只用于接受本机后续响应, 不能把对端数字或时间当作本机采样
+        if shared.cleared_at > 0 {
+            if five.is_some()
+                && self
+                    .quota
+                    .five_hour
+                    .is_some_and(|s| s.observed_at < shared.cleared_at)
+            {
+                self.quota.five_hour = None;
+            }
+            if week.is_some()
+                && self
+                    .quota
+                    .seven_day
+                    .is_some_and(|s| s.observed_at < shared.cleared_at)
+            {
+                self.quota.seven_day = None;
+                self.pending = None;
+            }
+        }
+
+        // 同周清零需要同一会话的后续响应确认, 旧终端定时刷新不算第二次确认
+        if let (Some(old), Some(new)) = (self.quota.seven_day, week) {
+            let reset = new.window.resets_at;
+            let used = new.window.used_percentage;
+            if reset > old.window.resets_at {
+                self.pending = None;
+                self.quota.cleared_at = 0;
+            } else if reset == old.window.resets_at {
+                if let Some(p) = &self.pending {
+                    if p.session == id && p.reset == reset {
+                        if used >= old.window.used_percentage {
+                            self.pending = None;
+                        } else if (1..=now).contains(&p.at) && (used > 0.0 || now - p.at >= 120) {
+                            self.quota = Quota {
+                                five_hour: p.five_hour.filter(|s| s.valid(now, FIVE_HOURS)),
+                                cleared_at: p.at,
+                                ..Default::default()
+                            };
+                            self.pending = None;
+                        }
+                    }
+                }
+                if used == 0.0
+                    && previous_week
+                        .is_some_and(|w| w.resets_at == reset && w.used_percentage > 0.0)
+                    && self.pending.is_none()
+                {
+                    self.pending = Some(PendingZero {
+                        session: id,
+                        five_hour: five.filter(|s| s.window.used_percentage == 0.0),
+                        at: now,
+                        reset,
+                    });
+                }
+            }
+        }
+        self.quota.merge(Quota {
+            five_hour: five,
+            seven_day: week,
+            cleared_at: 0,
+        });
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    if path.is_symlink() || !path.is_file() {
+        return T::default();
+    }
+    let mut data = Vec::new();
+    match File::open(path).and_then(|f| f.take(65537).read_to_end(&mut data)) {
+        Ok(n) if n <= 65536 => serde_json::from_slice(&data).unwrap_or_default(),
+        _ => T::default(),
+    }
+}
+
+fn private_file() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+fn lock_cache(path: &Path) -> Option<File> {
+    if path.is_symlink() {
+        return None;
+    }
+    let file = private_file()
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    for _ in 0..10 {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = private_file().create_new(true).open(&temp)?;
+    let result = file.write_all(data);
+    drop(file);
+    result
+        .and_then(|_| fs::rename(&temp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+}
+
+#[derive(Default)]
+pub struct UsageSegment {
+    codexbar_sync: bool,
 }
 
 impl UsageSegment {
     pub fn new() -> Self {
-        Self {
-            api_base_url: DEFAULT_API_BASE_URL.to_string(),
-            cache_duration: DEFAULT_CACHE_DURATION_SECS,
-            timeout: DEFAULT_TIMEOUT_SECS,
-        }
+        Self::default()
     }
 
     pub fn with_options(mut self, options: &HashMap<String, serde_json::Value>) -> Self {
-        if let Some(url) = options
-            .get("api_base_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            self.api_base_url = url.to_string();
-        }
-        if let Some(duration) = options.get("cache_duration").and_then(|v| v.as_u64()) {
-            self.cache_duration = duration;
-        }
-        if let Some(timeout) = options.get("timeout").and_then(|v| v.as_u64()) {
-            self.timeout = timeout;
-        }
+        self.codexbar_sync = options.get("codexbar_sync").and_then(|v| v.as_bool()) == Some(true);
         self
     }
 
@@ -111,24 +315,6 @@ impl UsageSegment {
         }
     }
 
-    fn format_reset_time(reset_time_str: Option<&str>) -> String {
-        if let Some(time_str) = reset_time_str {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(time_str) {
-                let mut local_dt = dt.with_timezone(&Local);
-                if local_dt.minute() > 45 {
-                    local_dt += Duration::hours(1);
-                }
-                return format!(
-                    "{}-{}-{}",
-                    local_dt.month(),
-                    local_dt.day(),
-                    local_dt.hour()
-                );
-            }
-        }
-        "?".to_string()
-    }
-
     fn claude_config_dir() -> Option<PathBuf> {
         if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
             let trimmed = dir.trim();
@@ -139,248 +325,91 @@ impl UsageSegment {
         dirs::home_dir().map(|home| home.join(".claude"))
     }
 
-    fn get_cache_path() -> Option<PathBuf> {
-        let config_dir = Self::claude_config_dir()?;
-        Some(config_dir.join("ccline").join(".api_usage_cache.json"))
-    }
-
-    fn load_cache(&self) -> Option<ApiUsageCache> {
-        let cache_path = Self::get_cache_path()?;
-        if !cache_path.exists() {
-            return None;
-        }
-
-        let content = std::fs::read_to_string(&cache_path).ok()?;
-        serde_json::from_str(&content).ok()
-    }
-
-    fn save_cache(&self, cache: &ApiUsageCache) {
-        if let Some(cache_path) = Self::get_cache_path() {
-            if let Some(parent) = cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+    fn collect_at(&self, input: &InputData, home: &Path, now: i64) -> SegmentData {
+        let dir = home.join("ccline");
+        let path = dir.join(CACHE_NAME);
+        let mut shared = Quota::default();
+        if self.codexbar_sync {
+            let bridge = home.join("codexbar-usage");
+            if !bridge.is_symlink() {
+                shared = read_json(&bridge.join("claude-quota.json"));
+                shared.validate(now);
             }
-            if let Ok(json) = serde_json::to_string_pretty(cache) {
-                let tmp_ext = format!("json.{}.tmp", std::process::id());
-                let tmp_path = cache_path.with_extension(tmp_ext);
-                if std::fs::write(&tmp_path, json).is_ok()
-                    && std::fs::rename(&tmp_path, &cache_path).is_err()
-                {
-                    let _ = std::fs::remove_file(&tmp_path);
+        }
+        let mut cache = Cache::default();
+        if !dir.is_symlink() && fs::create_dir_all(&dir).is_ok() {
+            let lock = dir.join(".native_usage.lock");
+            // 短暂竞争只影响本次落盘, 状态栏不能无限等待其他终端
+            let guard = lock_cache(&lock);
+            cache = read_json(&path);
+            let old = serde_json::to_vec(&cache).ok();
+            cache.codexbar_sync = self.codexbar_sync;
+            cache.observe(input, now, shared);
+            if guard.is_some() {
+                if let Ok(data) = serde_json::to_vec(&cache) {
+                    if old.as_ref() != Some(&data) {
+                        let _ = save(&path, &data);
+                    }
                 }
             }
-        }
-    }
-
-    fn is_cache_valid(&self, cache: &ApiUsageCache, now: DateTime<Utc>) -> bool {
-        if cache.five_hour_utilization.is_none() || cache.seven_day_utilization.is_none() {
-            return false;
-        }
-        cache
-            .cached_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|cached_at| {
-                let elapsed = now.signed_duration_since(cached_at.with_timezone(&Utc));
-                elapsed.num_seconds() < self.cache_duration as i64
-            })
-    }
-
-    fn is_in_backoff(cache: &ApiUsageCache, now: DateTime<Utc>) -> bool {
-        cache
-            .retry_after
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|until| now < until.with_timezone(&Utc))
-    }
-
-    fn should_skip_fetch(&self, cache: &ApiUsageCache, now: DateTime<Utc>) -> bool {
-        self.is_cache_valid(cache, now) || Self::is_in_backoff(cache, now)
-    }
-
-    fn backoff_seconds(consecutive_failures: u32, rate_limited: bool) -> i64 {
-        let shift = consecutive_failures.saturating_sub(1).min(6);
-        let (base, max) = if rate_limited {
-            (RATE_LIMIT_BACKOFF_BASE_SECS, RATE_LIMIT_BACKOFF_MAX_SECS)
         } else {
-            (ERROR_BACKOFF_BASE_SECS, ERROR_BACKOFF_MAX_SECS)
+            cache.observe(input, now, shared);
+        }
+        let mut quota = cache.quota;
+        quota.merge(shared);
+        Self::render(quota, now)
+    }
+
+    fn render(quota: Quota, now: i64) -> SegmentData {
+        let week = quota.seven_day.map(|s| s.window.used_percentage);
+        let five = quota.five_hour.map(|s| {
+            if s.window.resets_at <= now {
+                0.0
+            } else {
+                s.window.used_percentage
+            }
+        });
+        let percent = |v: Option<f64>| {
+            v.map(|n| format!("{}%", n.round() as u8))
+                .unwrap_or_else(|| "--".into())
         };
-        (base << shift).min(max)
-    }
-
-    fn user_agent(input: &InputData) -> String {
-        match input.version.as_deref().map(str::trim) {
-            Some(v) if !v.is_empty() => format!("claude-code/{}", v),
-            _ => "claude-code".to_string(),
-        }
-    }
-
-    fn extract_proxy_from_json(content: &str) -> Option<String> {
-        const PROXY_KEYS: &[&str] = &[
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ];
-
-        let settings: serde_json::Value = serde_json::from_str(content).ok()?;
-        let env = settings.get("env")?.as_object()?;
-        for key in PROXY_KEYS {
-            if let Some(val) = env.get(*key).and_then(|v| v.as_str()) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+        let primary = format!("{} {}", percent(week), percent(five));
+        let secondary = quota
+            .seven_day
+            .and_then(|s| DateTime::from_timestamp(s.window.resets_at, 0))
+            .map(|date| {
+                let mut local = date.with_timezone(&Local);
+                if local.minute() > 45 {
+                    local += Duration::hours(1);
                 }
-            }
+                format!("· {}-{}-{}", local.month(), local.day(), local.hour())
+            })
+            .unwrap_or_default();
+        let mut metadata = HashMap::new();
+        if let Some(v) = week {
+            metadata.insert("dynamic_icon".into(), Self::get_circle_icon(v / 100.0));
+            metadata.insert("seven_day_utilization".into(), v.to_string());
         }
-        None
-    }
-
-    fn get_proxy_from_settings_dir(config_dir: &Path) -> ProxySetting {
-        for filename in ["settings.local.json", "settings.json"] {
-            let path = config_dir.join(filename);
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Some(proxy) = Self::extract_proxy_from_json(&content) {
-                    return ProxySetting::Configured(proxy);
-                }
-            }
+        if let Some(v) = five {
+            metadata.insert("five_hour_utilization".into(), v.to_string());
         }
-        ProxySetting::None
-    }
-
-    fn build_agent(proxy_setting: ProxySetting) -> Option<ureq::Agent> {
-        match proxy_setting {
-            ProxySetting::Configured(proxy_url) => {
-                // Fail closed: if Claude Code settings configure a proxy that cannot be
-                // parsed or initialized, abort instead of silently falling back to direct IP.
-                let proxy = ureq::Proxy::new(&proxy_url).ok()?;
-                let agent = ureq::Agent::config_builder()
-                    .proxy(Some(proxy))
-                    .build()
-                    .new_agent();
-                Some(agent)
-            }
-            ProxySetting::None => Some(ureq::Agent::new_with_defaults()),
-        }
-    }
-
-    fn fetch_api_usage(&self, token: &str, user_agent: &str) -> FetchOutcome {
-        let proxy_setting = Self::claude_config_dir()
-            .map(|dir| Self::get_proxy_from_settings_dir(&dir))
-            .unwrap_or(ProxySetting::None);
-        let agent = match Self::build_agent(proxy_setting) {
-            Some(agent) => agent,
-            None => return FetchOutcome::ProxyError,
-        };
-
-        let url = format!("{}/api/oauth/usage", self.api_base_url);
-        let auth = format!("Bearer {}", token);
-        let response = agent
-            .get(&url)
-            .header("Authorization", auth.as_str())
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .header("User-Agent", user_agent)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(self.timeout)))
-            .build()
-            .call();
-
-        match response {
-            Ok(resp) => match resp.into_body().read_json() {
-                Ok(data) => FetchOutcome::Ok(data),
-                Err(_) => FetchOutcome::Failed,
-            },
-            Err(ureq::Error::StatusCode(429)) => FetchOutcome::RateLimited,
-            Err(_) => FetchOutcome::Failed,
+        SegmentData {
+            primary,
+            secondary,
+            metadata,
         }
     }
 }
 
 impl Segment for UsageSegment {
     fn collect(&self, input: &InputData) -> Option<SegmentData> {
-        let token = credentials::get_oauth_token()?;
-        let now = Utc::now();
-        let cached_data = self.load_cache();
-
-        let skip_fetch = cached_data
-            .as_ref()
-            .is_some_and(|cache| self.should_skip_fetch(cache, now));
-
-        let (five_hour_util, seven_day_util, resets_at) = if skip_fetch {
-            let cache = cached_data?;
-            (
-                cache.five_hour_utilization?,
-                cache.seven_day_utilization?,
-                cache.resets_at,
-            )
-        } else {
-            let ua = Self::user_agent(input);
-            match self.fetch_api_usage(&token, &ua) {
-                FetchOutcome::Ok(response) => {
-                    let cache = ApiUsageCache {
-                        five_hour_utilization: Some(response.five_hour.utilization),
-                        seven_day_utilization: Some(response.seven_day.utilization),
-                        resets_at: response.seven_day.resets_at.clone(),
-                        cached_at: Some(now.to_rfc3339()),
-                        retry_after: None,
-                        consecutive_failures: 0,
-                    };
-                    self.save_cache(&cache);
-                    (
-                        response.five_hour.utilization,
-                        response.seven_day.utilization,
-                        response.seven_day.resets_at,
-                    )
-                }
-                outcome @ (FetchOutcome::RateLimited | FetchOutcome::Failed) => {
-                    let mut cache = cached_data.unwrap_or_default();
-                    cache.consecutive_failures = cache.consecutive_failures.saturating_add(1);
-                    let wait_secs = Self::backoff_seconds(
-                        cache.consecutive_failures,
-                        matches!(outcome, FetchOutcome::RateLimited),
-                    );
-                    cache.retry_after = Some((now + Duration::seconds(wait_secs)).to_rfc3339());
-                    self.save_cache(&cache);
-                    (
-                        cache.five_hour_utilization?,
-                        cache.seven_day_utilization?,
-                        cache.resets_at,
-                    )
-                }
-                FetchOutcome::ProxyError => {
-                    let cache = cached_data?;
-                    (
-                        cache.five_hour_utilization?,
-                        cache.seven_day_utilization?,
-                        cache.resets_at,
-                    )
-                }
-            }
-        };
-
-        let dynamic_icon = Self::get_circle_icon(seven_day_util / 100.0);
-        let seven_day_percent = seven_day_util.round() as u8;
-        let five_hour_percent = five_hour_util.round() as u8;
-        let primary = format!("{}% {}%", seven_day_percent, five_hour_percent);
-        let secondary = format!("· {}", Self::format_reset_time(resets_at.as_deref()));
-
-        let mut metadata = HashMap::new();
-        metadata.insert("dynamic_icon".to_string(), dynamic_icon);
-        metadata.insert(
-            "five_hour_utilization".to_string(),
-            five_hour_util.to_string(),
-        );
-        metadata.insert(
-            "seven_day_utilization".to_string(),
-            seven_day_util.to_string(),
-        );
-
-        Some(SegmentData {
-            primary,
-            secondary,
-            metadata,
-        })
+        let now = Utc::now().timestamp();
+        if let Some(home) = Self::claude_config_dir() {
+            return Some(self.collect_at(input, &home, now));
+        }
+        let mut cache = Cache::default();
+        cache.observe(input, now, Quota::default());
+        Some(Self::render(cache.quota, now))
     }
 
     fn id(&self) -> SegmentId {
@@ -391,119 +420,232 @@ impl Segment for UsageSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn user_agent_uses_input_version() {
-        let with_ver: InputData = serde_json::from_str(r#"{"version":"2.1.280"}"#).unwrap();
-        assert_eq!(UsageSegment::user_agent(&with_ver), "claude-code/2.1.280");
+    const T: i64 = 1_800_000_000;
+    const END: i64 = T + 86000;
 
-        let without_ver: InputData = serde_json::from_str(r#"{}"#).unwrap();
-        assert_eq!(UsageSegment::user_agent(&without_ver), "claude-code");
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new() -> Self {
+            static ID: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ccline-usage-{}-{}",
+                std::process::id(),
+                ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            fs::create_dir(path.join("ccline")).unwrap();
+            Self(path)
+        }
+
+        fn read(&self) -> Cache {
+            serde_json::from_slice(&fs::read(self.0.join("ccline").join(CACHE_NAME)).unwrap())
+                .unwrap()
+        }
+
+        fn show(&self, value: &InputData, at: i64, sync: bool) -> String {
+            UsageSegment::new()
+                .with_options(&HashMap::from([("codexbar_sync".into(), sync.into())]))
+                .collect_at(value, &self.0, at)
+                .primary
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn input(session: &str, week: Option<f64>, five: Option<f64>) -> InputData {
+        serde_json::from_value(json!({
+            "session_id": session,
+            "rate_limits": {
+                "five_hour": {"used_percentage": five, "resets_at": T + 3600},
+                "seven_day": {"used_percentage": week, "resets_at": END}
+            }
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn extracts_proxy_case_insensitively_with_priority() {
-        let both = r#"{"env":{"HTTPS_PROXY":"http://127.0.0.1:7890","HTTP_PROXY":"http://127.0.0.1:8080"}}"#;
-        assert_eq!(
-            UsageSegment::extract_proxy_from_json(both).as_deref(),
-            Some("http://127.0.0.1:7890")
-        );
-
-        let lower = r#"{"env":{"https_proxy":"socks5://127.0.0.1:1080"}}"#;
-        assert_eq!(
-            UsageSegment::extract_proxy_from_json(lower).as_deref(),
-            Some("socks5://127.0.0.1:1080")
-        );
-
-        let fallback = r#"{"env":{"HTTPS_PROXY":"  ","all_proxy":"socks5h://127.0.0.1:1080"}}"#;
-        assert_eq!(
-            UsageSegment::extract_proxy_from_json(fallback).as_deref(),
-            Some("socks5h://127.0.0.1:1080")
-        );
-
-        let empty = r#"{"env":{}}"#;
-        assert_eq!(UsageSegment::extract_proxy_from_json(empty), None);
-    }
-
-    #[test]
-    fn settings_local_overrides_settings_json_proxy() {
-        let dir_name = format!("ccline-proxy-test-{}", std::process::id());
-        let dir = std::env::temp_dir().join(dir_name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"env":{"HTTPS_PROXY":"http://127.0.0.1:7890"}}"#,
+    fn missing_invalid_and_independently_expired_windows() {
+        let home = Home::new();
+        let empty = InputData::default();
+        fs::write(
+            home.0.join("ccline/.api_usage_cache.json"),
+            r#"{"five_hour_utilization":88,"seven_day_utilization":77}"#,
         )
         .unwrap();
+        assert_eq!(home.show(&empty, T, false), "-- --");
+        let malformed = serde_json::from_value(json!({"rate_limits":{
+            "five_hour": {"used_percentage": false, "resets_at": T+20},
+            "seven_day": {"used_percentage": 19.5, "resets_at": END}
+        }}))
+        .unwrap();
+        assert_eq!(home.show(&malformed, T, false), "20% --");
         assert_eq!(
-            UsageSegment::get_proxy_from_settings_dir(&dir),
-            ProxySetting::Configured("http://127.0.0.1:7890".to_string())
+            home.show(&input("a", Some(120.), Some(-5.)), T + 1, false),
+            "20% --"
         );
+        assert_eq!(
+            home.show(&input("a", None, Some(33.)), T + 2, false),
+            "20% 33%"
+        );
+        assert_eq!(home.show(&empty, T + 3600, false), "20% 0%");
+        assert_eq!(home.show(&empty, END, false), "-- 0%");
+        let next = serde_json::from_value(json!({"rate_limits":{
+            "five_hour": {"used_percentage": 43, "resets_at": END+FIVE_HOURS},
+            "seven_day": {"used_percentage": 1, "resets_at": (END+WEEK)*1000}
+        }}))
+        .unwrap();
+        assert_eq!(home.show(&next, END, false), "-- 43%");
+    }
 
-        std::fs::write(
-            dir.join("settings.local.json"),
-            r#"{"env":{"https_proxy":"socks5://127.0.0.1:1080"}}"#,
+    #[test]
+    fn same_week_reset_survives_stale_session_redraws() {
+        let home = Home::new();
+        let active = input("active", Some(99.), Some(81.));
+        let old = input("idle", Some(96.), None);
+        let zero = input("active", Some(0.), Some(0.));
+        assert_eq!(home.show(&old, T, false), "96% --");
+        assert_eq!(home.show(&active, T + 1, false), "99% 81%");
+        assert_eq!(home.show(&zero, T + 2, false), "99% 81%");
+        assert_eq!(home.show(&zero, T + 130, false), "99% 81%");
+        assert_eq!(
+            home.show(&input("active", Some(5.), None), T + 135, false),
+            "5% 0%"
+        );
+        assert_eq!(home.show(&old, T + 140, false), "5% 0%");
+        assert_eq!(
+            home.show(&input("unseen", Some(92.), None), T + 150, false),
+            "5% 0%"
+        );
+        let quota = home.read().quota;
+        assert_eq!(quota.cleared_at, T + 2);
+        assert_eq!(quota.seven_day.unwrap().observed_at, T + 135);
+        assert_eq!(quota.five_hour.unwrap().observed_at, T + 2);
+    }
+
+    #[test]
+    fn brief_zero_and_duplicate_redraw_do_not_confirm_a_reset() {
+        let home = Home::new();
+        let prior = input("active", Some(80.), Some(12.));
+        home.show(&prior, T, false);
+        home.show(&input("active", Some(0.), Some(0.)), T + 5, false);
+        home.show(&prior, T + 6, false);
+        assert_eq!(
+            home.show(&input("active", Some(74.), Some(9.)), T + 130, false),
+            "80% 12%"
+        );
+        assert_eq!(home.read().quota.seven_day.unwrap().observed_at, T);
+    }
+
+    #[test]
+    fn shared_quota_is_opt_in_and_never_echoed_to_native_cache() {
+        let home = Home::new();
+        let bridge = home.0.join("codexbar-usage");
+        fs::create_dir(&bridge).unwrap();
+        fs::write(
+            bridge.join("claude-quota.json"),
+            json!({
+                "cleared_at": T+10,
+                "seven_day": {"used_percentage":5,"observed_at":T+20,"resets_at":END},
+                "five_hour": {"used_percentage":35,"observed_at":T+20,"resets_at":T+3600}
+            })
+            .to_string(),
         )
         .unwrap();
+        let fresh = Home::new();
+        fs::create_dir(fresh.0.join("codexbar-usage")).unwrap();
+        fs::copy(
+            bridge.join("claude-quota.json"),
+            fresh.0.join("codexbar-usage/claude-quota.json"),
+        )
+        .unwrap();
+        let idle = input("idle", Some(96.), None);
+        assert_eq!(fresh.show(&idle, T + 20, true), "5% 35%");
+        assert_eq!(fresh.read().quota, Quota::default());
+        assert_eq!(fresh.show(&idle, T + 21, false), "-- --");
+        let prior = input("local", Some(92.), Some(77.));
+        home.show(&prior, T, false);
+        assert_eq!(home.show(&prior, T + 21, false), "92% 77%");
+        let original = home.read().quota;
+        assert_eq!(home.show(&prior, T + 22, true), "5% 35%");
+        assert_eq!(home.read().quota, original);
+        assert!(home.read().codexbar_sync);
+        let next = input("local", Some(6.), Some(39.));
+        assert_eq!(home.show(&next, T + 23, true), "6% 39%");
+        assert_eq!(home.show(&InputData::default(), T + 24, false), "6% 39%");
+        assert!(!home.read().codexbar_sync);
         assert_eq!(
-            UsageSegment::get_proxy_from_settings_dir(&dir),
-            ProxySetting::Configured("socks5://127.0.0.1:1080".to_string())
+            Home::new().show(&InputData::default(), T + 24, true),
+            "-- --"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn build_agent_fails_closed_on_invalid_proxy_and_supports_socks5() {
-        let invalid = ProxySetting::Configured("://invalid-proxy".to_string());
-        let http = ProxySetting::Configured("http://127.0.0.1:7890".to_string());
-        let socks5 = ProxySetting::Configured("socks5://127.0.0.1:1080".to_string());
-        assert!(UsageSegment::build_agent(invalid).is_none());
-        assert!(UsageSegment::build_agent(http).is_some());
-        assert!(UsageSegment::build_agent(socks5).is_some());
-        assert!(UsageSegment::build_agent(ProxySetting::None).is_some());
+    fn fresh_zero_is_confirmed_only_after_another_response() {
+        let home = Home::new();
+        home.show(&input("active", Some(90.), Some(77.)), T, false);
+        let zero = |requests| {
+            serde_json::from_value(json!({
+                "session_id": "active",
+                "prompt_cache": {"requests":requests},
+                "rate_limits": {
+                    "five_hour":{"used_percentage":0,"resets_at":T+3600},
+                    "seven_day":{"used_percentage":0,"resets_at":END}
+                }
+            }))
+            .unwrap()
+        };
+        assert_eq!(home.show(&zero(2), T + 5, false), "90% 77%");
+        assert_eq!(home.show(&zero(2), T + 130, false), "90% 77%");
+        assert_eq!(home.show(&zero(3), T + 135, false), "0% 0%");
+        assert_eq!(home.read().quota.cleared_at, T + 5);
     }
 
     #[test]
-    fn backoff_scales_and_caps() {
-        assert_eq!(UsageSegment::backoff_seconds(1, true), 60);
-        assert_eq!(UsageSegment::backoff_seconds(2, true), 120);
-        assert_eq!(UsageSegment::backoff_seconds(10, true), 900);
-        assert_eq!(UsageSegment::backoff_seconds(1, false), 30);
-        assert_eq!(UsageSegment::backoff_seconds(2, false), 60);
-        assert_eq!(UsageSegment::backoff_seconds(10, false), 300);
-    }
-
-    #[test]
-    fn legacy_cache_deserializes_cleanly() {
-        let legacy = r#"{
-            "five_hour_utilization": 18.5,
-            "seven_day_utilization": 26.0,
-            "resets_at": "2026-09-20T00:00:00Z",
-            "cached_at": "2026-09-17T10:00:00Z"
-        }"#;
-        let cache: ApiUsageCache = serde_json::from_str(legacy).unwrap();
-        assert_eq!(cache.five_hour_utilization, Some(18.5));
-        assert_eq!(cache.seven_day_utilization, Some(26.0));
-        assert_eq!(cache.consecutive_failures, 0);
-        assert!(cache.retry_after.is_none());
-    }
-
-    #[test]
-    fn with_options_overrides_defaults() {
-        let mut opts = HashMap::new();
-        opts.insert(
-            "api_base_url".to_string(),
-            serde_json::Value::String("https://proxy.example.com".to_string()),
+    fn bounded_cache_and_unavailable_lock_do_not_block_rendering() {
+        let home = Home::new();
+        let dir = home.0.join("ccline");
+        let path = dir.join(CACHE_NAME);
+        fs::write(&path, vec![b' '; 65537]).unwrap();
+        let _lock = lock_cache(&dir.join(".native_usage.lock")).unwrap();
+        assert_eq!(
+            home.show(&input("a", Some(1.), Some(22.)), T, false),
+            "1% 22%"
         );
-        opts.insert("cache_duration".to_string(), serde_json::Value::from(60));
-        opts.insert("timeout".to_string(), serde_json::Value::from(5));
+        assert_eq!(fs::metadata(path).unwrap().len(), 65537);
+    }
 
-        let seg = UsageSegment::new().with_options(&opts);
-        assert_eq!(seg.api_base_url, "https://proxy.example.com");
-        assert_eq!(seg.cache_duration, 60);
-        assert_eq!(seg.timeout, 5);
+    #[test]
+    fn concurrent_windows_share_only_accepted_native_fields() {
+        let home = Home::new();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for value in [
+                input("private_week", Some(33.), None),
+                input("private_five", None, Some(45.)),
+            ] {
+                let home = &home;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    home.show(&value, T, false);
+                });
+            }
+        });
+        assert_eq!(home.show(&InputData::default(), T + 1, false), "33% 45%");
+        let path = home.0.join("ccline").join(CACHE_NAME);
+        assert!(!fs::read_to_string(&path).unwrap().contains("private_"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 }

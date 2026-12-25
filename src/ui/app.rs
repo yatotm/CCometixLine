@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn inline_options_expand_toggle_bool_and_edit_uint() {
-        let config = ThemePresets::get_cometix();
+        let mut config = ThemePresets::get_cometix();
         let session_idx = config
             .segments
             .iter()
@@ -913,6 +913,9 @@ mod tests {
             .position(|s| s.id == SegmentId::Directory)
             .unwrap();
 
+        config.segments[usage_idx]
+            .options
+            .insert("custom".into(), 180.into());
         let mut app = App::new(config);
         app.selected_segment = session_idx;
         app.selected_panel = Panel::Settings;
@@ -932,7 +935,6 @@ mod tests {
             .and_then(|v| v.as_bool());
         assert_eq!(show_name, Some(false));
 
-        // Switch to usage and inline-edit cache_duration (index 1)
         app.selected_segment = usage_idx;
         app.sync_options_selection();
         app.selected_field = FieldSelection::OptionItem(1);
@@ -945,7 +947,7 @@ mod tests {
         assert!(app.editing_option.is_none());
         let dur = app.config.segments[usage_idx]
             .options
-            .get("cache_duration")
+            .get("custom")
             .and_then(|v| v.as_u64());
         assert_eq!(dur, Some(185));
 

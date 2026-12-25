@@ -8,13 +8,21 @@ A high-performance Claude Code statusline tool written in Rust with Git integrat
 ![License:MIT](https://img.shields.io/static/v1?label=License&message=MIT&color=blue&style=flat-square)
 
 > **Fork notice** — this is a maintained fork of [Haleclipse/CCometixLine](https://github.com/Haleclipse/CCometixLine) (based on v1.1.2), published to npm as `@yatotm/ccline`. Changes on top of upstream v1:
-> - **Usage segment** shows both 7-day and 5-hour utilization (`7d% 5h%`) via `/api/oauth/usage` for cross-device accuracy, with strict fail-closed `settings.json` / `settings.local.json` proxy handling (including `socks5`), 429 backoff, and real Claude Code version User-Agent.
+> - **Usage segment** reads 7-day and 5-hour usage (`7d% 5h%`) from Claude Code’s native `rate_limits`. It makes no quota requests and reads no Claude credentials. CodexBar integration is opt-in.
 > - **Context window** uses native `context_window` telemetry (`context_window_size`, `current_usage`, `used_percentage`) with 1M detection, Fable/Mythos defaults, and dynamic warning/critical colors (`≥60%` yellow, `≥80%` red).
 > - **Prompt Cache & Claude Code 2.1.x telemetry**: new `Cache` segment showing cache TTL countdown and hit ratio; `Model` shows reasoning effort (`Low`/`Med`/`High`/`xHigh`/`Max`), fast mode, and active agent; `Git` shows worktree badges (and uses a single `git status --porcelain=v2 --branch` call with `CREATE_NO_WINDOW` on Windows); `Session` shows `/rename` session names (toggle via `show_name = false`); `OutputStyle` shows Vim mode.
 > - **Adaptive multi-line wrap**: automatically wraps cleanly between segments onto two or more lines when the terminal (`COLUMNS`) is too narrow.
 > - **Windows icons**: with the stock cmd/PowerShell fonts (no Nerd Font installed) icons fall back to the theme's emoji variants instead of showing `?`; with a Nerd Font installed, Material Design glyphs outside the BMP are swapped for BMP equivalents. Override detection with `CCLINE_NERD_FONT=1` / `0`. `ccline --install-font` installs a bundled Nerd Font symbols font for Windows Terminal.
 > - **Default config** is the `cometix` theme with every segment enabled.
 > - Lenient per-field JSON deserialization (accepts `model` as bare string, float durations, null/missing fields).
+
+## Offline subscription usage
+
+[Claude Code’s status line](https://code.claude.com/docs/en/statusline#rate-limit-usage) can supply each window independently after the first response. Local terminals share `ccline/.native_usage.json` under `CLAUDE_CONFIG_DIR` (default `~/.claude`). Missing data shows `--`. Once a known five-hour window ends, usage shows `0%` until the next response supplies the new deadline. The date still refers to the weekly reset in local time.
+
+The usage options `api_base_url`, `cache_duration` and `timeout` are ignored. The old `.api_usage_cache.json` file is left untouched.
+
+For devices on the same subscription, run `ccline --codexbar` or set `codexbar_sync = true` under the usage segment’s `[segments.options]`. This opts into exchanging quota readings through your configured CodexBar hub and probes. CC Line reads only the local `codexbar-usage/claude-quota.json` snapshot. Standalone use requires no configuration. Keep different subscriptions in separate configuration directories and out of the same sync group.
 
 ## Screenshots
 

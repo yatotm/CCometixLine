@@ -70,7 +70,7 @@ SETTINGS_TEMPLATE: Dict = {
     "crossSessionInbound": "refuse",
 }
 
-# ---- 本机 ~/.claude/ccline/config.toml 原样内嵌 (usage 段 cache_duration=180 即自动刷新) ----
+# ---- 本机 ~/.claude/ccline/config.toml 原样内嵌 ----
 CCLINE_CONFIG_TOML = '''theme = "cometix"
 
 [style]
@@ -172,9 +172,7 @@ c16 = 14
 text_bold = false
 
 [segments.options]
-api_base_url = "https://api.anthropic.com"
-cache_duration = 180
-timeout = 2
+codexbar_sync = false
 
 [[segments]]
 id = "cost"
@@ -1057,7 +1055,7 @@ def install_ccline(o: Opts):
 
     cfg = CCLINE_CONFIG_TOML.replace('mode = "nerd_font"', f'mode = "{o.ccline_icons}"', 1)
     cfg_path = os.path.join(ccline_dir(), "config.toml")
-    log(f"写入 {tilde(cfg_path)} (图标模式 {o.ccline_icons}, usage 段 180s 自动刷新)")
+    log(f"写入 {tilde(cfg_path)} (图标模式 {o.ccline_icons}, usage 段使用原生额度)")
     if not o.dry_run:
         with open(lp(cfg_path), "w", encoding="utf-8") as f:
             f.write(cfg)
